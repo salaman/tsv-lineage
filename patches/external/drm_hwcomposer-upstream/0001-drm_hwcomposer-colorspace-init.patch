@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 15:29:45 +0100
+Subject: [PATCH 2/4] compositor: initialize and update LayerData::colorspace,
+ treat unspecified as BT.709
+
+Since 'Flatten scene on colorspace mismatch for non-colorpipe devices',
+a scene is flattened to client composition when two layers have different
+colorspaces. Two problems made that comparison wrong:
+
+- LayerData::colorspace had no initializer, and
+  HwcLayer::PopulateLayerData() only set it for a non-default colorspace,
+  so a layer with Dataspace::UNKNOWN (e.g. the status bar) compared with an
+  indeterminate value (seen: 988867984) and nearly every frame with the
+  status bar visible was flattened to the GPU.
+- For the same reason, a layer that changed from e.g. BT.601 back to
+  UNKNOWN kept BT.601.
+
+Initialize it to kDefault, always copy the layer's current colorspace, and
+treat kDefault as kBt709 when comparing, because SurfaceFlinger treats
+UNKNOWN as sRGB.
+---
+ compositor/CompositionPlanner.h | 14 +++++++++++---
+ compositor/LayerData.h          |  2 +-
+ hwc/HwcLayer.cpp                |  6 +++---
+ 3 files changed, 15 insertions(+), 7 deletions(-)
+
+diff --git a/compositor/CompositionPlanner.h b/compositor/CompositionPlanner.h
+index 8a07451..c507d7f 100644
+--- a/compositor/CompositionPlanner.h
++++ b/compositor/CompositionPlanner.h
+@@ -109,11 +109,19 @@ class CompositionPlanner {
+       return false;
+     }
+ 
+-    auto get_colorspace = [](const auto& item) {
++    // SurfaceFlinger treats an UNKNOWN dataspace (kDefault) as sRGB, which has
++    // BT.709 primaries; e.g. the status bar is UNKNOWN while apps are V0_SRGB.
++    // Treating them as different would flatten nearly every frame.
++    auto normalize = [](auto colorspace) {
++      using Colorspace = decltype(colorspace);
++      return colorspace == Colorspace::kDefault ? Colorspace::kBt709
++                                                : colorspace;
++    };
++    auto get_colorspace = [&normalize](const auto& item) {
+       if constexpr (std::is_pointer_v<std::decay_t<decltype(item)>>) {
+-        return item->GetLayerData().colorspace;
++        return normalize(item->GetLayerData().colorspace);
+       } else {
+-        return item.layer->GetLayerData().colorspace;
++        return normalize(item.layer->GetLayerData().colorspace);
+       }
+     };
+ 
+diff --git a/compositor/LayerData.h b/compositor/LayerData.h
+index e944426..ad19594 100644
+--- a/compositor/LayerData.h
++++ b/compositor/LayerData.h
+@@ -144,7 +144,7 @@ struct LayerData {
+   std::shared_ptr<IDrmFbIdHandle> fb;
+   PresentInfo pi;
+   SharedFd acquire_fence;
+-  HwcColorspace colorspace;
++  HwcColorspace colorspace{};
+   TransferFunction transfer_func;
+   FrameTimeHistory frame_time_history;
+   std::optional<float> brightness;
+diff --git a/hwc/HwcLayer.cpp b/hwc/HwcLayer.cpp
+index 459b0af..b6ec2cd 100644
+--- a/hwc/HwcLayer.cpp
++++ b/hwc/HwcLayer.cpp
+@@ -96,9 +96,9 @@ void HwcLayer::PopulateLayerData() {
+   if (blend_mode_ != BufferBlendMode::kUndefined) {
+     layer_data_.bi->blend_mode = blend_mode_;
+   }
+-  if (colorspace_ != HwcColorspace::kDefault) {
+-    layer_data_.colorspace = colorspace_;
+-  }
++  // Always copy, so a layer that goes back to UNKNOWN (kDefault) does not keep
++  // the colorspace of an earlier buffer.
++  layer_data_.colorspace = colorspace_;
+   if (color_encoding_ != BufferColorEncoding::kUndefined) {
+     layer_data_.bi->color_encoding = color_encoding_;
+   }
+-- 
+2.56.1
+
