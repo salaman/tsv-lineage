@@ -422,7 +422,7 @@ index 0000000..633eda5
 +
 +// NOLINTEND(readability-magic-numbers)
 diff --git a/utils/properties.cpp b/utils/properties.cpp
-index fe2b6ea..0166ef4 100644
+index 06bb4fc..eb8ba3c 100644
 --- a/utils/properties.cpp
 +++ b/utils/properties.cpp
 @@ -16,6 +16,7 @@
@@ -433,7 +433,7 @@ index fe2b6ea..0166ef4 100644
  #include <optional>
  #include <string>
  
-@@ -158,6 +159,13 @@ auto Properties::ScaleWithGpu() -> bool {
+@@ -164,6 +165,13 @@ auto Properties::ScaleWithGpu() -> bool {
    return (property_get_bool("vendor.hwc.drm.scale_with_gpu", 0) != 0);
  }
  
@@ -448,17 +448,14 @@ index fe2b6ea..0166ef4 100644
    return (property_get_bool("vendor.hwc.drm.enable_virtual_display", 0) != 0);
  }
 diff --git a/utils/properties.h b/utils/properties.h
-index d19d42d..9914eeb 100644
+index 0ea6a7c..ec565d1 100644
 --- a/utils/properties.h
 +++ b/utils/properties.h
-@@ -32,6 +32,7 @@ class Properties {
-   static auto InternalDisplayNames() -> std::string;
+@@ -33,6 +33,7 @@ class Properties {
+   static auto BacklightName(const std::string &connector) -> std::string;
    static auto UseOverlayPlanes() -> bool;
    static auto ScaleWithGpu() -> bool;
 +  static auto ScalingGpuHoldMs() -> int32_t;
    static auto EnableVirtualDisplay() -> bool;
    static auto EnableExternalDisplays() -> bool;
    static auto EnableHdcpOnHotplug() -> bool;
--- 
-2.56.1
-

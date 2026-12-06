@@ -6,7 +6,7 @@ Subject: [PATCH] sepolicy: label SurfaceFlinger's virtual-display HWC option
 Origin: Local ThinkSmart View port
 Source: https://github.com/LineageOS/android_device_mainline_common
 License: Apache-2.0 (modified upstream sources)
-Base-commit: f49f55117276cc2603fd7f6aeb78b859535f8e8d
+Base-commit: f1a2d4936a3680f76b4430c1701c563975e58990
 
 SurfaceFlinger reads vendor.display.vds_allow_hwc during initialization,
 even when the property is unset. Without a specific context the lookup
@@ -21,7 +21,7 @@ default vendor property bucket or change the option's default value.
 @@ -12,6 +12,7 @@ vendor.dlkm.modules.ready			u:object_r:vendor_dlkm_prop:s0 exact bool
  
  # Graphics (drm_hwc)
- vendor.hwc.drm.device		u:object_r:vendor_hwc_drm_prop:s0 exact string
+ vendor.hwc.drm.			u:object_r:vendor_hwc_drm_prop:s0
 +vendor.display.vds_allow_hwc	u:object_r:vendor_hwc_drm_prop:s0 exact bool
  
  # Graphics (Mesa)

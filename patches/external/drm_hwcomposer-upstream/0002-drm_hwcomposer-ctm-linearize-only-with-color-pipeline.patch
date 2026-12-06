@@ -26,7 +26,7 @@ Change-Id: I09091b5bd8efe18084d86261ce9875638f110147
  1 file changed, 3 insertions(+), 1 deletion(-)
 
 diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
-index 92aab46..808cf32 100644
+index 75bc373..ef0a1fe 100644
 --- a/hwc/HwcDisplay.cpp
 +++ b/hwc/HwcDisplay.cpp
 @@ -163,7 +163,9 @@ void HwcDisplay::SetColorTransformMatrix(
@@ -40,6 +40,3 @@ index 92aab46..808cf32 100644
    }
  
    UpdateColorTransformMatrix();
--- 
-2.56.1
-
