@@ -85,6 +85,18 @@ edl w boot boot.img
 
 Do not write any userdata/cache/metadata wipe images during an update.
 
+## First boot
+
+The first boot after a clean install or an update takes longer than later boots
+(about one to two minutes instead of about 30 seconds): Android scans packages,
+unpacks APEX modules and compiles apps. Background compilation continues for a
+few minutes after the UI appears.
+
+After a clean install, Wi-Fi occasionally does not come up on that first boot:
+the slow first boot delays the firmware mounts, and the Wi-Fi chip's probe can
+then time out. Settings shows Wi-Fi off and it cannot be switched on. Reboot
+once; later boots are not affected.
+
 ## Readback and preserved partitions
 
 ```sh

@@ -29,6 +29,15 @@ OTA installation is not supported. This is an experimental userdebug build
 with enforcing SELinux and verified boot disabled. The inherited userdebug
 `su` and `backuptool` domains remain permissive.
 
+The security patch level shown in Settings is the string LineageOS sets for
+the branch. The build contains the LineageOS sources at the revisions in the
+[locked manifest](manifests/locked.xml), which can already include fixes from a
+later bulletin before LineageOS updates that string.
+
+Known issue: on the first boot after a clean install, Wi-Fi can fail to come up
+(no `wlan0`, the Wi-Fi switch cannot be turned on). Reboot once; it does not
+recur on later boots. See [FLASHING.md](FLASHING.md#first-boot).
+
 ## Contents and requirements
 
 | Item | Location / requirement |
@@ -39,7 +48,7 @@ with enforcing SELinux and verified boot disabled. The inherited userdebug
 | Platform / mainline sources | LineageOS `lineage-24.0`; exact revisions in the [locked manifest](manifests/locked.xml) |
 | Community kernel configuration | `upstream/xiaomi-mainline` Git submodule |
 | Changes to upstream projects | `patches/<Android project path>/0001-description.patch` |
-| Private firmware | 29 files; recorded checksums for [200628.084](config/firmware-CD_18781Y.200628.084.sha256) and [210228.109](config/firmware-CD_18781Y.210228.109.sha256); not distributed |
+| Private firmware | 29 files; recorded checksum sets per stock release in [`config/firmware-*.sha256`](config/) (200628.084, 210228.109, 210507.111, 211116.114 and a mixed 211116.114 profile); not distributed |
 | Build host | x86-64 Linux; dependencies in [Dockerfile](Dockerfile); budget **350 GiB free** |
 | Installation | Stock GPT and working [EDL](https://github.com/bkerler/edl) setup; see [FLASHING.md](FLASHING.md) |
 

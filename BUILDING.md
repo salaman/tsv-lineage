@@ -62,6 +62,25 @@ leaves uncommitted changes and stops on errors without resetting sources.
 Scripts and patches require LF line endings; `.gitattributes` enforces this
 for new checkouts.
 
+### Update an existing source tree
+
+When `manifests/locked.xml` changes (for example after pulling a newer
+revision of this repository), reset the patched projects first, because the
+patch helper leaves its changes uncommitted:
+
+```sh
+find "$DEVICE/patches" -name '*.patch' -exec dirname {} \; | sort -u \
+  | sed "s#^$DEVICE/patches/##" | while read -r project; do
+    git -C "$project" reset -q --hard && git -C "$project" clean -fdq
+  done
+```
+
+Then repeat the `repo init` and `repo sync` commands above with the new
+`SOURCE_REV`, and apply the patch queues again. If `repo sync` reports that a
+project's hooks or remote differ, LineageOS has moved that project to a fork of
+its own (as some security-bulletin projects were in December 2026): rerun the
+sync with `--force-sync` after confirming the project has no local changes.
+
 ## 3. Extract firmware
 
 ### Firmware inputs
