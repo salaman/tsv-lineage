@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Werner Buck <wernerbuck@gmail.com>
+Subject: [PATCH] media: i2c: s5kc505a: match requested CSI rate to the PLL
+
+All four mode tables program the same OP PLL (24 MHz / 4 * 160),
+giving 960 Mbps per lane and the advertised 480 MHz link frequency.
+The two cropped modes instead request 858 Mbps in the requested-link-rate
+register pair, 0x0820/0x0821.
+
+On ThinkSmart's S5KC505A, the 1296x736 mode produces malformed RAW10
+groups at the end of each line. These become moving red/green dots
+after debayering, on the top edge when the camera is rotated 270 degrees.
+Sensor colour bars reproduce the malformed bytes; CSID-generated
+incrementing data does not. Setting only 0x0821 to 0xc0 removes the
+corruption in raw capture and H.264, and restoring 0x5a brings it back.
+
+Use the same 960 Mbps request as the other modes. Leave PLLs, crop,
+output dimensions, exposure and frame timing unchanged.
+
+Origin: Local ThinkSmart View port
+Base-commit: 1c1a919fd728c881e7ccaf3cf18a3cf3055e0429
+Assisted-by: OpenAI GPT-6 Astra
+---
+ drivers/media/i2c/s5kc505a.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/i2c/s5kc505a.c b/drivers/media/i2c/s5kc505a.c
+--- a/drivers/media/i2c/s5kc505a.c
++++ b/drivers/media/i2c/s5kc505a.c
+@@ -335,7 +335,7 @@ static const struct cci_reg_sequence s5kc505a_mode2_regs[] = {
+ 	{ CCI_REG8(0x3c17), 0x00 },
+ 	{ CCI_REG8(0x3c1f), 0x00 },
+ 	{ CCI_REG8(0x0820), 0x03 },
+-	{ CCI_REG8(0x0821), 0x5a },
++	{ CCI_REG8(0x0821), 0xc0 },
+ 	{ CCI_REG8(0x0b05), 0x01 },
+ 	{ CCI_REG8(0x3303), 0x02 },
+ 	{ CCI_REG8(0x3301), 0x00 },
+@@ -399,7 +399,7 @@ static const struct cci_reg_sequence s5kc505a_mode3_regs[] = {
+ 	{ CCI_REG8(0x3c17), 0x00 },
+ 	{ CCI_REG8(0x3c1f), 0x00 },
+ 	{ CCI_REG8(0x0820), 0x03 },
+-	{ CCI_REG8(0x0821), 0x5a },
++	{ CCI_REG8(0x0821), 0xc0 },
+ 	{ CCI_REG8(0x0b05), 0x01 },
+ 	{ CCI_REG8(0x3303), 0x02 },
+ 	{ CCI_REG8(0x3301), 0x10 },
