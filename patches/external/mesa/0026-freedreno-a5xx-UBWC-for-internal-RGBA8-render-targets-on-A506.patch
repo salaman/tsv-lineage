@@ -1,0 +1,254 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Fri, 12 Dec 2026 15:00:00 +0100
+Subject: [PATCH 26/26] freedreno/a5xx: UBWC for internal RGBA8 render targets
+ on A506
+
+v3: address the 2026-12-12 review. (1) An internal A506 UBWC render target
+that is exported is linearized in fd_resource_get_handle() before the handle
+is created, so the backing is never swapped after export and a later
+imageLoad/imageStore bind (which skips decompression for shared resources)
+gets a linear layout the a5xx image path can handle; the importer sees
+later writes because the exported BO is the final one. (2) fd_resource_uncompress()
+now returns bool instead of assert-only, and fd_set_shader_images() skips
+binding the image (with perf_debug) when the linear transition fails, so a
+release build no longer binds the still-compressed image.
+
+Verified on unit 1 with the ubwcimage test (render, imageLoad, imageStore,
+draw-after-image, dma-buf round trip, and the new reverse order
+render -> export -> imageStore -> import): all match at 256x256 and 800x800,
+exported modifier LINEAR. Before v3 the reverse order gave 100 % wrong
+pixels.
+
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+---
+diff --git a/src/freedreno/drm/freedreno_drmif.h b/src/freedreno/drm/freedreno_drmif.h
+index 8e36c51b..a07f7106 100644
+--- a/src/freedreno/drm/freedreno_drmif.h
++++ b/src/freedreno/drm/freedreno_drmif.h
+@@ -131,6 +131,7 @@ int fd_fence_wait(struct fd_fence *f);
+ #define FD_BO_SCANOUT             BITSET_BIT(5)
+ 
+ /* internal bo flags: */
++#define _FD_BO_NOHEAP             BITSET_BIT(6) /* Never sub-allocate from a BO heap */
+ #define _FD_BO_NOSYNC             BITSET_BIT(7) /* Avoid userspace fencing on control buffers */
+ 
+ /* Additional flags hinting usage, only used for tracing.  Buffers without
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_resource.c b/src/gallium/drivers/freedreno/a5xx/fd5_resource.c
+index a972c1f9..448bab42 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_resource.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_resource.c
+@@ -29,6 +29,18 @@ fd5_layout_resource(struct fd_resource *rsc, enum fd_layout_type type)
+    if (FD_DBG(LRZ) && has_depth(prsc->format) && !is_z32(prsc->format))
+       setup_lrz(rsc);
+ 
++   if (type == FD_LAYOUT_UBWC) {
++      /* Internal UBWC on A506 (see a506_internal_ubwc_ok()): the same
++       * single-plane layout and size limit as imported gralloc UBWC buffers.
++       * Fall back to linear, the default for internal a5xx textures.
++       */
++      struct fdl_image_params p = fd_image_params(prsc, true, 0, 0);
++      if (fdl5_layout_ubwc_rgba8888(&rsc->layout, &p) &&
++          rsc->layout.size < (1u << 26))
++         return rsc->layout.size;
++      type = FD_LAYOUT_LINEAR;
++   }
++
+    if (type >= FD_LAYOUT_TILED)
+       tile_mode = fd5_tile_mode(prsc);
+    if (type == FD_LAYOUT_UBWC)
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index 876e5088..94e8482e 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -190,7 +190,13 @@ realloc_bo(struct fd_resource *rsc, uint32_t size)
+    struct fd_screen *screen = fd_screen(rsc->b.b.screen);
+    uint32_t flags =
+       ((prsc->target == PIPE_BUFFER) ? FD_BO_HINT_BUFFER : FD_BO_HINT_IMAGE) |
+-      COND(rsc->layout.tile_mode, FD_BO_NOMAP) |
++      COND(rsc->layout.tile_mode && !(screen->gen == 5 && rsc->layout.ubwc),
++           FD_BO_NOMAP) |
++      /* a5xx UBWC images stay mappable (flags cleared on the CPU), so keep them
++       * out of the BO heap like the NOMAP UBWC images of a6xx: heap
++       * sub-allocations are only 64-byte aligned.
++       */
++      COND(screen->gen == 5 && rsc->layout.ubwc, _FD_BO_NOHEAP) |
+       COND((prsc->usage == PIPE_USAGE_STAGING) &&
+            (prsc->flags & PIPE_RESOURCE_FLAG_MAP_COHERENT),
+            FD_BO_CACHED_COHERENT) |
+@@ -212,7 +218,21 @@ realloc_bo(struct fd_resource *rsc, uint32_t size)
+     * the kernel, which are zeroed).  sleep(1) in this spot didn't work
+     * around the issue, but any memset value seems to.
+     */
+-   if (rsc->layout.ubwc) {
++   if (rsc->layout.ubwc && screen->gen == 5) {
++      /* a5xx has no clear_ubwc: zero the flags of the internal allocation on
++       * the CPU (the flags plane is about 1/256 of the image). If the BO
++       * can't be mapped, lay the resource out linear and allocate again.
++       */
++      void *map = rsc->bo ? fd_bo_map(rsc->bo) : NULL;
++      if (map) {
++         memset(map, 0, rsc->layout.ubwc_layer_size);
++      } else if (rsc->bo) {
++         perf_debug("%" PRSC_FMT ": UBWC flags not mappable, using linear",
++                    PRSC_ARGS(prsc));
++         realloc_bo(rsc, screen->layout_resource(rsc, FD_LAYOUT_LINEAR));
++         return;
++      }
++   } else if (rsc->layout.ubwc) {
+       rsc->needs_ubwc_clear = true;
+    }
+ 
+@@ -1272,6 +1292,25 @@ has_explicit_modifier(const uint64_t *modifiers, int count)
+     return false;
+ }
+ 
++/* A506: UBWC for internal single-sample, single-level RGBA8 render targets,
++ * the same single-plane layout as imported gralloc UBWC buffers. Shader
++ * images are excluded (fd5_image has no UBWC); a resource that is bound as
++ * an image later is uncompressed in fd_set_shader_images().
++ */
++static bool
++a506_internal_ubwc_ok(struct fd_screen *screen, const struct pipe_resource *t)
++{
++   return screen->supports_a506_ubwc && !FD_DBG(NOUBWC) && !FD_DBG(NOTILE) &&
++          t->target == PIPE_TEXTURE_2D &&
++          t->format == PIPE_FORMAT_R8G8B8A8_UNORM && t->last_level == 0 &&
++          t->nr_samples <= 1 && t->array_size == 1 && t->depth0 == 1 &&
++          (t->bind & PIPE_BIND_RENDER_TARGET) &&
++          t->usage != PIPE_USAGE_STAGING &&
++          !(t->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_LINEAR |
++                       PIPE_BIND_USE_FRONT_RENDERING | PIPE_BIND_CONST_BW |
++                       PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SHADER_IMAGE));
++}
++
+ static enum fd_layout_type
+ get_best_layout(struct fd_screen *screen,
+                 const struct pipe_resource *tmpl, const uint64_t *modifiers,
+@@ -1280,6 +1319,12 @@ get_best_layout(struct fd_screen *screen,
+    const bool can_implicit = has_implicit_modifier(modifiers, count);
+    const bool can_explicit = has_explicit_modifier(modifiers, count);
+ 
++   /* a5xx keeps internal textures linear (no screen->tile_mode), so decide
++    * this before the linear early-outs below.
++    */
++   if (can_implicit && a506_internal_ubwc_ok(screen, tmpl))
++      return FD_LAYOUT_UBWC;
++
+    /* First, find all the conditions which would force us to linear */
+    if (!screen->tile_mode)
+       return FD_LAYOUT_LINEAR;
+diff --git a/src/gallium/drivers/freedreno/freedreno_state.c b/src/gallium/drivers/freedreno/freedreno_state.c
+index 23f982c0..8237b16e 100644
+--- a/src/gallium/drivers/freedreno/freedreno_state.c
++++ b/src/gallium/drivers/freedreno/freedreno_state.c
+@@ -226,6 +226,14 @@ fd_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
+ 
+          if (buf->resource) {
+             bool write = buf->access & PIPE_IMAGE_ACCESS_WRITE;
++            struct fd_resource *img_rsc = fd_resource(buf->resource);
++
++            /* a5xx images have no UBWC: an internal A506 UBWC render target
++             * that is bound as an image after creation goes linear here.
++             */
++            if (ctx->screen->gen == 5 && img_rsc->layout.ubwc &&
++                !img_rsc->b.is_shared)
++               fd_resource_uncompress(ctx, img_rsc, true);
+ 
+             fd_resource_set_usage(buf->resource, FD_DIRTY_IMAGE);
+             fd_dirty_shader_resource(ctx, buf->resource, shader,
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -27,6 +27,7 @@
+ #include "freedreno_query_hw.h"
+ #include "freedreno_resource.h"
+ #include "freedreno_screen.h"
++#include "util/u_debug.h"
+ #include "freedreno_util.h"
+ 
+ #include <errno.h>
+@@ -564,17 +565,18 @@
+  * blit, and swapping the state between shadow and original resource so it
+  * appears to the gallium frontends as if nothing changed.
+  */
+-void
++bool
+ fd_resource_uncompress(struct fd_context *ctx, struct fd_resource *rsc, bool linear)
+ {
+    tc_assert_driver_thread(ctx->tc);
+ 
+    uint64_t modifier = linear ? DRM_FORMAT_MOD_LINEAR : DRM_FORMAT_MOD_QCOM_TILED3;
+ 
+-   ASSERTED bool success = fd_try_shadow_resource(ctx, rsc, 0, NULL, modifier);
+-
+-   /* shadow should not fail in any cases where we need to uncompress: */
+-   assert(success);
++   /* The shadow can fail (e.g. the linear allocation fails).  Return the
++    * result instead of only asserting: in a release build the assert is
++    * compiled out and the caller would bind the still-compressed image.
++    */
++   return fd_try_shadow_resource(ctx, rsc, 0, NULL, modifier);
+ }
+ 
+ /**
+@@ -1114,6 +1116,22 @@
+ {
+    struct fd_resource *rsc = fd_resource(prsc);
+ 
++   /* a5xx images have no UBWC.  An internal A506 UBWC render target that is
++    * exported must go out linear: once shared, fd_set_shader_images() skips
++    * the decompression and the a5xx image path gets a layout it cannot
++    * handle.  Transition now, while no external handle exists yet, so the
++    * backing is never swapped after export and the importer sees all later
++    * writes.  Already-imported UBWC buffers keep their modifier, as before.
++    */
++   if (prsc->target != PIPE_BUFFER && !rsc->b.is_shared &&
++       fd_screen(pscreen)->supports_a506_ubwc &&
++       rsc->layout.ubwc_layer_size) {
++      struct fd_context *actx = fd_screen_aux_context_get(pscreen);
++      if (!fd_resource_uncompress(actx, rsc, true))
++         debug_warning("a5xx: failed to linearize internal UBWC image before export");
++      fd_screen_aux_context_put(pscreen);
++   }
++
+    rsc->b.is_shared = true;
+ 
+    if (prsc->target == PIPE_BUFFER)
+--- a/src/gallium/drivers/freedreno/freedreno_resource.h
++++ b/src/gallium/drivers/freedreno/freedreno_resource.h
+@@ -356,7 +356,7 @@
+ bool fd_resource_busy(struct pipe_screen *pscreen, struct pipe_resource *prsc,
+                       unsigned usage);
+ 
+-void fd_resource_uncompress(struct fd_context *ctx,
++bool fd_resource_uncompress(struct fd_context *ctx,
+                             struct fd_resource *rsc,
+                             bool linear) assert_dt;
+ void fd_resource_dump(struct fd_resource *rsc, const char *name);
+--- a/src/gallium/drivers/freedreno/freedreno_state.c
++++ b/src/gallium/drivers/freedreno/freedreno_state.c
+@@ -230,10 +230,19 @@
+ 
+             /* a5xx images have no UBWC: an internal A506 UBWC render target
+              * that is bound as an image after creation goes linear here.
++             * If the linear transition fails, do not bind the image at all:
++             * the a5xx image path cannot handle UBWC, and a release build
++             * would not be stopped by the assert inside uncompress.
+              */
+             if (ctx->screen->gen == 5 && img_rsc->layout.ubwc &&
+-                !img_rsc->b.is_shared)
+-               fd_resource_uncompress(ctx, img_rsc, true);
++                !img_rsc->b.is_shared &&
++                !fd_resource_uncompress(ctx, img_rsc, true)) {
++               perf_debug_ctx(ctx, "a5xx: linearize of UBWC image failed, not binding\n");
++               pipe_resource_reference(&buf->resource, NULL);
++               buf->resource = NULL;
++               so->enabled_mask &= ~BIT(n);
++               continue;
++            }
+ 
+             fd_resource_set_usage(buf->resource, FD_DIRTY_IMAGE);
+             fd_dirty_shader_resource(ctx, buf->resource, shader,
+
+-- 
+2.47.0
