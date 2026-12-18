@@ -1,0 +1,737 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 07:41:33 +0000
+Subject: [PATCH] freedreno/a5xx: linearize UBWC images without racing
+ other contexts
+
+a5xx images have no UBWC, so binding an internal A506 UBWC texture as a
+shader image switches it to a linear layout (fd_set_shader_images ->
+fd_resource_uncompress -> fd_try_shadow_resource). That path assumes no
+other context uses the resource at the same time, but another context
+may sample it (with threaded context: on another driver thread):
+
+- a5xx emit built the texture descriptor from the layout and read the
+  BO without a lock, so it could pair the UBWC descriptor with the new
+  linear BO; the fd5 blitter and image emit read layout and BO the same
+  way;
+- the copy that fills the new BO sits in the binding context's batch,
+  after the swap, and another context's submission is not ordered after
+  it (each context submits on its own queue, without implicit sync once
+  fence fds are used);
+- it flushes other contexts' render batches from the binding thread, and
+  rebind_resource() writes other contexts' dirty state from it;
+- a write by another context during the copy would be lost.
+
+Linearize for image binds with fd_resource_linearize() instead:
+
+- if a batch of another context renders to or writes the resource, leave
+  it alone for now (reading a texture that another context renders to
+  without a flush is undefined for the application anyway);
+- flush only this context's batches, wait for work already submitted on
+  the resource, copy it into a new linear resource and wait for the
+  copy;
+- then, under the screen lock, swap the storage only if nothing wrote
+  the resource meanwhile (a write generation, bumped by batch write
+  tracking and CPU maps for write) and its storage did not change; if
+  another context linearized it meanwhile, use that;
+- bump a screen-wide storage generation instead of touching other
+  contexts: each context compares it before its next draw or dispatch
+  and emits all its state again, on its own thread.
+
+This fails when an image bind races another context's unflushed
+rendering to, or writes into, the same resource (or, rarely, when
+allocating or waiting for the copy fails). The slot then keeps the
+resource and the next draw or dispatch tries again: at most once per
+batch, and again after an image bind or a fence wait. Until it succeeds
+the context skips all its draws (for a graphics stage) or dispatches
+(for compute), including their render target writes, since a5xx has no
+image descriptor for a UBWC resource.
+
+a5xx emit_textures, fd5_emit_images and the fd5 blitter read the layout
+and the BO under the screen lock, as fd6_texture_state() does on a6xx,
+so a descriptor matches the BO it points at against
+fd_resource_linearize(). fd5_sampler_view_update() asserts the lock.
+The older paths that replace storage without that lock
+(fd_try_shadow_resource() for discards, realloc_bo() on invalidate) are
+unchanged.
+
+The swap code is factored out of fd_try_shadow_resource(), which is
+otherwise unchanged.
+
+Assisted-by: LLM
+
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c b/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c
+index 240e5394e7b..01adb6ff06b 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c
+@@ -670,7 +670,12 @@ fd5_blitter_blit(struct fd_context *ctx,
+       /* I don't *think* we need to handle blits between buffer <-> !buffer */
+       assert(info->src.resource->target != PIPE_BUFFER);
+       assert(info->dst.resource->target != PIPE_BUFFER);
++      /* the layouts and the BOs come from the same storage, see
++       * emit_textures() in fd5_emit.c
++       */
++      fd_screen_lock(ctx->screen);
+       emit_blit(batch->draw, info);
++      fd_screen_unlock(ctx->screen);
+ 
+       /* a separate stencil is a resource of its own, so it needs its own blit */
+       if ((info->mask & PIPE_MASK_S) && src->stencil && dst->stencil) {
+@@ -687,7 +692,9 @@ fd5_blitter_blit(struct fd_context *ctx,
+          fd_batch_resource_write(batch, dst->stencil);
+          fd_screen_unlock(ctx->screen);
+ 
++         fd_screen_lock(ctx->screen);
+          emit_blit(batch->draw, &sinfo);
++         fd_screen_unlock(ctx->screen);
+       }
+    }
+ 
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
+index 7856989aa90..95eeb983de4 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
+@@ -357,6 +357,14 @@ emit_textures(struct fd_context *ctx, struct fd_ringbuffer *ring,
+       OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS) |
+                         CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
+       OUT_RING(ring, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
++
++      /* Another context can switch a resource to new storage at any time
++       * (fd_resource_linearize()), under the screen lock.  Build the
++       * descriptors and read the BO they point at under the same lock, so a
++       * descriptor always matches the BO it points at (as
++       * fd6_texture_state() does).
++       */
++      fd_screen_lock(ctx->screen);
+       for (i = 0; i < tex->num_textures; i++) {
+          static const struct fd5_pipe_sampler_view dummy_view = {};
+          const struct fd5_pipe_sampler_view *view = &dummy_view;
+@@ -393,6 +401,7 @@ emit_textures(struct fd_context *ctx, struct fd_ringbuffer *ring,
+          OUT_RING(ring, view->texconst10);
+          OUT_RING(ring, view->texconst11);
+       }
++      fd_screen_unlock(ctx->screen);
+    }
+ 
+    return needs_border;
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_image.c b/src/gallium/drivers/freedreno/a5xx/fd5_image.c
+index 61dae7adf44..0b4084041ad 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_image.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_image.c
+@@ -46,7 +46,10 @@ translate_image(struct fd5_image *img, struct pipe_image_view *pimg)
+    struct pipe_resource *prsc = pimg->resource;
+    struct fd_resource *rsc = fd_resource(prsc);
+ 
+-   if (!pimg->resource) {
++   /* No image for a UBWC resource (a5xx images have no UBWC): it waits for
++    * its linearization, see fd_set_shader_images().
++    */
++   if (!pimg->resource || rsc->layout.ubwc) {
+       memset(img, 0, sizeof(*img));
+       return;
+    }
+@@ -203,6 +206,8 @@ fd5_emit_images(struct fd_context *ctx, struct fd_ringbuffer *ring,
+    unsigned enabled_mask = so->enabled_mask;
+    const struct ir3_ibo_mapping *m = &v->image_mapping;
+ 
++   /* the layout and the BO come from the same storage, see emit_textures() */
++   fd_screen_lock(ctx->screen);
+    while (enabled_mask) {
+       unsigned index = u_bit_scan(&enabled_mask);
+       struct fd5_image img;
+@@ -214,4 +219,5 @@ fd5_emit_images(struct fd_context *ctx, struct fd_ringbuffer *ring,
+       emit_image_ssbo(ring, v->num_ssbos + index, &img,
+                       shader);
+    }
++   fd_screen_unlock(ctx->screen);
+ }
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_texture.c b/src/gallium/drivers/freedreno/a5xx/fd5_texture.c
+index 15bea431c13..0f7c42b5afe 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_texture.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_texture.c
+@@ -132,7 +132,9 @@ fd5_sampler_view_create(struct pipe_context *pctx, struct pipe_resource *prsc,
+ }
+ 
+ /* Build the texture constants from the current resource layout.  Called on
+- * the driver thread (emit), so it sees layout changes made there.
++ * the driver thread (emit), so it sees layout changes made there, with the
++ * screen lock held, so it sees no layout change in the middle (another
++ * context changes the storage under that lock).
+  */
+ void
+ fd5_sampler_view_update(struct fd5_pipe_sampler_view *so)
+@@ -143,6 +145,8 @@ fd5_sampler_view_update(struct fd5_pipe_sampler_view *so)
+    enum pipe_format format = cso->format;
+    unsigned lvl, layers = 0;
+ 
++   fd_screen_assert_locked(fd_screen(prsc->screen));
++
+    if (format == PIPE_FORMAT_X32_S8X24_UINT) {
+       rsc = rsc->stencil;
+       format = rsc->b.b.format;
+diff --git a/src/gallium/drivers/freedreno/freedreno_batch.c b/src/gallium/drivers/freedreno/freedreno_batch.c
+index 22172e576cc..49edabc089f 100644
+--- a/src/gallium/drivers/freedreno/freedreno_batch.c
++++ b/src/gallium/drivers/freedreno/freedreno_batch.c
+@@ -521,6 +521,7 @@ fd_batch_resource_write(struct fd_batch *batch, struct fd_resource *rsc)
+     * invalidate (which may have left the write_batch state in place).
+     */
+    rsc->valid = true;
++   p_atomic_inc(&rsc->write_gen);
+ 
+    if (track->write_batch == batch)
+       return;
+diff --git a/src/gallium/drivers/freedreno/freedreno_context.h b/src/gallium/drivers/freedreno/freedreno_context.h
+index 79529aac2e7..8db474b0c1d 100644
+--- a/src/gallium/drivers/freedreno/freedreno_context.h
++++ b/src/gallium/drivers/freedreno/freedreno_context.h
+@@ -388,6 +388,18 @@ struct fd_context {
+     */
+    bool no_implicit_sync;
+ 
++   /* screen->storage_gen this context saw last, see
++    * fd_context_check_storage():
++    */
++   uint32_t storage_gen dt;
++
++   /* a5xx: stages with an image whose resource could not be linearized
++    * yet, see fd_set_shader_images(), and the batch of the last retry
++    * (UINT_MAX: retry at the next draw or dispatch):
++    */
++   uint8_t image_linearize_pending dt;
++   unsigned image_linearize_retry_seqno dt;
++
+    /* track last known reset status globally and per-context to
+     * determine if more resets occurred since then.  If global reset
+     * count increases, it means some other context crashed.  If
+@@ -713,6 +725,47 @@ fd_context_all_dirty(struct fd_context *ctx) assert_dt
+    }
+ }
+ 
++void fd_image_linearize_retry(struct fd_context *ctx) assert_dt;
++
++/* a5xx: let the next draw or dispatch retry the images that wait for their
++ * linearization (called on the driver thread, like the rest of the context's
++ * state changes)
++ */
++static inline void
++fd_context_retry_images(struct fd_context *ctx) in_dt
++{
++   ctx->image_linearize_retry_seqno = UINT_MAX;
++}
++
++/* Before a draw or dispatch, on this context's own thread: another context
++ * may have switched a resource to new storage (fd_resource_linearize()), and
++ * the state this context emitted may still point at the old storage, so emit
++ * everything again; and an image bind of this context may still wait for its
++ * resource to be linearized (tried again at most once per batch).  Returns
++ * false if the draw or dispatch must be skipped because one of its stages has
++ * such an image: a5xx has no image for a UBWC resource.
++ */
++static inline bool
++fd_context_check_storage(struct fd_context *ctx, bool compute) assert_dt
++{
++   uint32_t gen = p_atomic_read(&ctx->screen->storage_gen);
++
++   if (unlikely(gen != ctx->storage_gen)) {
++      ctx->storage_gen = gen;
++      fd_context_all_dirty(ctx);
++   }
++
++   if (likely(!ctx->image_linearize_pending) || ctx->in_blit ||
++       ctx->in_shadow || ctx->blitter->running)
++      return true;
++
++   fd_image_linearize_retry(ctx);
++
++   uint8_t stages = compute ? BIT(MESA_SHADER_COMPUTE)
++                            : (uint8_t)~BIT(MESA_SHADER_COMPUTE);
++   return !(ctx->image_linearize_pending & stages);
++}
++
+ static inline void
+ fd_context_all_clean(struct fd_context *ctx) assert_dt
+ {
+diff --git a/src/gallium/drivers/freedreno/freedreno_draw.c b/src/gallium/drivers/freedreno/freedreno_draw.c
+index 837f03dc169..557b89b1f13 100644
+--- a/src/gallium/drivers/freedreno/freedreno_draw.c
++++ b/src/gallium/drivers/freedreno/freedreno_draw.c
+@@ -315,6 +315,11 @@ fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+    if (!fd_render_condition_check(pctx))
+       return;
+ 
++   if (!fd_context_check_storage(ctx, false)) {
++      perf_debug_ctx(ctx, "a5xx: draw skipped, an image waits for linearization");
++      return;
++   }
++
+    /* Upload a user index buffer. */
+    struct pipe_resource *indexbuf = NULL;
+    unsigned index_offset = 0;
+@@ -565,6 +570,11 @@ fd_launch_grid(struct pipe_context *pctx,
+    if (!fd_render_condition_check(pctx))
+       return;
+ 
++   if (!fd_context_check_storage(ctx, true)) {
++      perf_debug_ctx(ctx, "a5xx: dispatch skipped, an image waits for linearization");
++      return;
++   }
++
+    batch = fd_context_batch_nondraw(ctx);
+    fd_batch_reference(&save_batch, ctx->batch);
+    fd_batch_reference(&ctx->batch, batch);
+diff --git a/src/gallium/drivers/freedreno/freedreno_fence.c b/src/gallium/drivers/freedreno/freedreno_fence.c
+index a1841518f92..e171aea69c9 100644
+--- a/src/gallium/drivers/freedreno/freedreno_fence.c
++++ b/src/gallium/drivers/freedreno/freedreno_fence.c
+@@ -218,6 +218,12 @@ fd_pipe_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *f
+ 
+    MESA_TRACE_FUNC();
+ 
++   /* a5xx: another context's work may be done now, so an image that waits
++    * for its linearization may be tried again before the next draw or
++    * dispatch
++    */
++   fd_context_retry_images(ctx);
++
+    /* NOTE: we don't expect the combination of fence-fd + async-flush-fence,
+     * so timeout==0 is ok here:
+     */
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index a6680687113..b25d457f0e3 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -359,6 +359,43 @@ is_renderable(struct pipe_resource *prsc)
+          prsc->nr_storage_samples, PIPE_BIND_RENDER_TARGET);
+ }
+ 
++/* Give rsc the storage (BO, layout) of shadow, and shadow the old storage of
++ * rsc, with a new seqno for rsc.  Batches that referenced rsc now reference
++ * shadow, which holds the storage they were built against.  Called with the
++ * screen lock held.
++ */
++static void
++swap_storage_locked(struct fd_context *ctx, struct fd_resource *rsc,
++                    struct fd_resource *shadow)
++{
++   struct fd_batch *batch;
++
++   fd_screen_assert_locked(ctx->screen);
++
++   SWAP(rsc->bo, shadow->bo);
++   SWAP(rsc->valid, shadow->valid);
++
++   /* swap() doesn't work because you can't typeof() the bitfield. */
++   bool temp = shadow->needs_ubwc_clear;
++   shadow->needs_ubwc_clear = rsc->needs_ubwc_clear;
++   rsc->needs_ubwc_clear = temp;
++
++   SWAP(rsc->layout, shadow->layout);
++   rsc->seqno = seqno_next_u16(&ctx->screen->rsc_seqno);
++
++   /* at this point, the newly created shadow buffer is not referenced
++    * by any batches, but the existing rsc (probably) is.  We need to
++    * transfer those references over:
++    */
++   assert(shadow->track->batch_mask == 0);
++   foreach_batch (batch, &ctx->screen->batch_cache, rsc->track->batch_mask) {
++      struct set_entry *entry = _mesa_set_search_pre_hashed(batch->resources, rsc->hash, rsc);
++      _mesa_set_remove(batch->resources, entry);
++      _mesa_set_add_pre_hashed(batch->resources, shadow->hash, shadow);
++   }
++   SWAP(rsc->track, shadow->track);
++}
++
+ /**
+  * @rsc: the resource to shadow
+  * @level: the level to discard (if box != NULL, otherwise ignored)
+@@ -449,28 +486,7 @@ fd_try_shadow_resource(struct fd_context *ctx, struct fd_resource *rsc,
+    DBG("shadow: %p (%d, %p) -> %p (%d, %p)", rsc, rsc->b.b.reference.count,
+        rsc->track, shadow, shadow->b.b.reference.count, shadow->track);
+ 
+-   SWAP(rsc->bo, shadow->bo);
+-   SWAP(rsc->valid, shadow->valid);
+-
+-   /* swap() doesn't work because you can't typeof() the bitfield. */
+-   bool temp = shadow->needs_ubwc_clear;
+-   shadow->needs_ubwc_clear = rsc->needs_ubwc_clear;
+-   rsc->needs_ubwc_clear = temp;
+-
+-   SWAP(rsc->layout, shadow->layout);
+-   rsc->seqno = seqno_next_u16(&ctx->screen->rsc_seqno);
+-
+-   /* at this point, the newly created shadow buffer is not referenced
+-    * by any batches, but the existing rsc (probably) is.  We need to
+-    * transfer those references over:
+-    */
+-   assert(shadow->track->batch_mask == 0);
+-   foreach_batch (batch, &ctx->screen->batch_cache, rsc->track->batch_mask) {
+-      struct set_entry *entry = _mesa_set_search_pre_hashed(batch->resources, rsc->hash, rsc);
+-      _mesa_set_remove(batch->resources, entry);
+-      _mesa_set_add_pre_hashed(batch->resources, shadow->hash, shadow);
+-   }
+-   SWAP(rsc->track, shadow->track);
++   swap_storage_locked(ctx, rsc, shadow);
+ 
+    fd_screen_unlock(ctx->screen);
+ 
+@@ -579,6 +595,191 @@ fd_resource_uncompress(struct fd_context *ctx, struct fd_resource *rsc, bool lin
+    return fd_try_shadow_resource(ctx, rsc, 0, NULL, modifier);
+ }
+ 
++/* Does a batch of another context write the resource or render to it?
++ * Called with the screen lock held.
++ */
++static bool
++other_ctx_renders_locked(struct fd_context *ctx, struct fd_resource *rsc)
++{
++   struct fd_batch *batch;
++
++   fd_screen_assert_locked(ctx->screen);
++
++   if (rsc->track->write_batch && rsc->track->write_batch->ctx != ctx)
++      return true;
++
++   foreach_batch (batch, &ctx->screen->batch_cache, rsc->track->bc_batch_mask) {
++      if (batch->ctx != ctx)
++         return true;
++   }
++
++   return false;
++}
++
++/**
++ * a5xx: give an internal UBWC texture a linear layout for a shader image bind
++ * (a5xx images have no UBWC).
++ *
++ * fd_try_shadow_resource() swaps the storage first and fills it afterwards in
++ * this context's batch, and flushes every context's batches that render to
++ * the resource.  That is only safe if no other context uses the resource at
++ * the same time.  Here another context (with threaded context: another driver
++ * thread) may sample the resource while it changes, so:
++ *  - the linear copy is complete on the GPU before the resource switches to
++ *    it: another context's submissions are not ordered after this context's,
++ *    so it must never see storage whose content is still being written;
++ *  - only this context's batches are flushed.  If a batch of another context
++ *    renders to or writes the resource, the layout is left alone and false is
++ *    returned; the caller binds no image (reading a texture that another
++ *    context renders to without a flush is undefined);
++ *  - the switch happens under the screen lock, under which a5xx emit builds
++ *    its texture descriptors and reads the BO (emit_textures()), so a
++ *    descriptor always matches the BO it points at.
++ * Work other contexts already emitted keeps using the old UBWC storage, which
++ * their batches keep alive.  Their state is not touched from this thread: the
++ * switch bumps screen->storage_gen, and each context emits all its state
++ * again before its next draw or dispatch (fd_context_check_storage()).
++ * A write to the resource meanwhile (write_gen) makes the copy stale; then
++ * the resource is left alone and false is returned, and the caller tries
++ * again later.  Work already submitted on the resource is waited for before
++ * the copy.
++ */
++bool
++fd_resource_linearize(struct fd_context *ctx, struct fd_resource *rsc)
++   assert_dt
++{
++   struct pipe_context *pctx = &ctx->base;
++   struct pipe_resource *prsc = &rsc->b.b;
++   struct fd_screen *screen = ctx->screen;
++   struct fd_batch *flush[ARRAY_SIZE(screen->batch_cache.batches) + 1] = {};
++   const uint64_t modifier = DRM_FORMAT_MOD_LINEAR;
++   unsigned nflush = 0;
++   uint32_t write_gen;
++   uint16_t seqno;
++   bool busy;
++
++   tc_assert_driver_thread(ctx->tc);
++
++   if (prsc->next || prsc->target == PIPE_BUFFER)
++      return false;
++
++   /* This context's batches that write the resource or render to it: */
++   fd_screen_lock(screen);
++   if (!rsc->layout.ubwc) {
++      /* another context linearized it meanwhile */
++      fd_screen_unlock(screen);
++      return true;
++   }
++   busy = other_ctx_renders_locked(ctx, rsc);
++   if (!busy) {
++      struct fd_batch *batch;
++
++      if (rsc->track->write_batch)
++         fd_batch_reference_locked(&flush[nflush++], rsc->track->write_batch);
++      foreach_batch (batch, &screen->batch_cache, rsc->track->bc_batch_mask) {
++         if (batch != rsc->track->write_batch)
++            fd_batch_reference_locked(&flush[nflush++], batch);
++      }
++   }
++   seqno = rsc->seqno;
++   write_gen = p_atomic_read(&rsc->write_gen);
++   fd_screen_unlock(screen);
++
++   if (busy) {
++      perf_debug_ctx(ctx, "a5xx: UBWC image is rendered to by another context, not linearized");
++      return false;
++   }
++
++   for (unsigned i = 0; i < nflush; i++) {
++      fd_batch_flush(flush[i]);
++      fd_batch_reference(&flush[i], NULL);
++   }
++
++   /* Work on the resource that is already submitted, also by other contexts,
++    * may still run: the copy below is not ordered after it (contexts submit
++    * on their own queues, without implicit sync once fence fds are used).
++    * A write submitted later was recorded after the check above, so the
++    * write_gen check below sees it.
++    */
++   if (fd_resource_wait(ctx, rsc, FD_BO_PREP_READ)) {
++      perf_debug_ctx(ctx, "a5xx: UBWC image busy, not linearized");
++      return false;
++   }
++
++   struct pipe_resource *plin = pctx->screen->resource_create_with_modifiers(
++      pctx->screen, prsc, &modifier, 1);
++   if (!plin)
++      return false;
++
++   struct fd_resource *lin = fd_resource(plin);
++   bool fallback = !is_renderable(prsc);
++
++   struct pipe_blit_info blit = {};
++   blit.dst.resource = plin;
++   blit.dst.format = plin->format;
++   blit.src.resource = prsc;
++   blit.src.format = prsc->format;
++   blit.mask = util_format_get_mask(prsc->format);
++   blit.filter = PIPE_TEX_FILTER_NEAREST;
++
++   /* Disable occlusion queries during the copy. */
++   bool saved_active_queries = ctx->active_queries;
++   pctx->set_active_query_state(pctx, false);
++
++   for (unsigned l = 0; l <= prsc->last_level; l++) {
++      blit.dst.level = blit.src.level = l;
++      blit.dst.box.width = blit.src.box.width = u_minify(prsc->width0, l);
++      blit.dst.box.height = blit.src.box.height = u_minify(prsc->height0, l);
++      blit.dst.box.depth = blit.src.box.depth = u_minify(prsc->depth0, l);
++
++      for (int i = 0; i < prsc->array_size; i++) {
++         blit.dst.box.z = blit.src.box.z = i;
++         do_blit(ctx, &blit, fallback);
++      }
++   }
++
++   pctx->set_active_query_state(pctx, saved_active_queries);
++
++   /* Submit the copy and wait until it is done. */
++   fd_bc_flush_writer(ctx, lin);
++   if (fd_resource_wait(ctx, lin, FD_BO_PREP_READ)) {
++      perf_debug_ctx(ctx, "a5xx: UBWC image copy not finished, not linearized");
++      pipe_resource_reference(&plin, NULL);
++      return false;
++   }
++
++   bool ok = false, swapped = false;
++
++   fd_screen_lock(screen);
++   if (rsc->seqno != seqno) {
++      /* another context switched the storage meanwhile; if it linearized
++       * it, the image can use it as it is
++       */
++      ok = !rsc->layout.ubwc;
++   } else if (p_atomic_read(&rsc->write_gen) == write_gen &&
++              !other_ctx_renders_locked(ctx, rsc)) {
++      /* nothing wrote the resource meanwhile, the copy is current */
++      swap_storage_locked(ctx, rsc, lin);
++      p_atomic_inc(&screen->storage_gen);
++      ok = swapped = true;
++   }
++   fd_screen_unlock(screen);
++
++   if (swapped) {
++      fd_screen_lock(screen);
++      fd_resource_lock(rsc);
++      rebind_resource_in_ctx(ctx, rsc);
++      fd_resource_unlock(rsc);
++      fd_screen_unlock(screen);
++   } else if (!ok) {
++      perf_debug_ctx(ctx, "a5xx: UBWC image changed while it was linearized, not linearized");
++   }
++
++   pipe_resource_reference(&plin, NULL);
++
++   return ok;
++}
++
+ /**
+  * Debug helper to hexdump a resource.
+  */
+@@ -1049,6 +1250,9 @@ fd_resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
+    DBG("prsc=%p, level=%u, usage=%x, box=%dx%d+%d,%d", prsc, level, usage,
+        box->width, box->height, box->x, box->y);
+ 
++   if (usage & PIPE_MAP_WRITE)
++      p_atomic_inc(&rsc->write_gen);
++
+    if ((usage & PIPE_MAP_DIRECTLY) && rsc->layout.tile_mode) {
+       DBG("CANNOT MAP DIRECTLY!\n");
+       return NULL;
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.h b/src/gallium/drivers/freedreno/freedreno_resource.h
+index 8e9942736e2..4bdebe84eff 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.h
++++ b/src/gallium/drivers/freedreno/freedreno_resource.h
+@@ -127,6 +127,11 @@ struct fd_resource {
+    /* Sequence # incremented each time bo changes: */
+    uint16_t seqno;
+ 
++   /* Incremented on every write (batch write tracking, CPU map for write),
++    * see fd_resource_linearize():
++    */
++   uint32_t write_gen;
++
+    /* Is this buffer a replacement created by threaded_context to avoid
+     * a stall in PIPE_MAP_DISCARD_WHOLE_RESOURCE|PIPE_MAP_WRITE case?
+     * If so, it no longer "owns" it's rsc->track, and so should not
+@@ -356,6 +361,8 @@ void fd_replace_buffer_storage(struct pipe_context *ctx,
+ bool fd_resource_busy(struct pipe_screen *pscreen, struct pipe_resource *prsc,
+                       unsigned usage);
+ 
++bool fd_resource_linearize(struct fd_context *ctx,
++                           struct fd_resource *rsc) assert_dt;
+ bool fd_resource_uncompress(struct fd_context *ctx,
+                             struct fd_resource *rsc,
+                             bool linear) assert_dt;
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.h b/src/gallium/drivers/freedreno/freedreno_screen.h
+index 413651f622e..be748247cb6 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.h
++++ b/src/gallium/drivers/freedreno/freedreno_screen.h
+@@ -72,6 +72,12 @@ struct fd_screen {
+     */
+    bool has_threaded_ctx;
+ 
++   /* Incremented each time fd_resource_linearize() switches a resource to
++    * new storage; each context compares it with the value it saw last before
++    * it draws, see fd_context_check_storage().
++    */
++   uint32_t storage_gen;
++
+    const struct fd_dev_id *dev_id;
+    uint8_t gen;      /* GPU (major) generation */
+    uint32_t gpu_id;  /* 220, 305, etc */
+diff --git a/src/gallium/drivers/freedreno/freedreno_state.c b/src/gallium/drivers/freedreno/freedreno_state.c
+index 3608950ede1..9f662028779 100644
+--- a/src/gallium/drivers/freedreno/freedreno_state.c
++++ b/src/gallium/drivers/freedreno/freedreno_state.c
+@@ -199,6 +199,44 @@ fd_set_shader_buffers(struct pipe_context *pctx, mesa_shader_stage shader,
+    fd_context_dirty_shader(ctx, shader, FD_DIRTY_SHADER_SSBO);
+ }
+ 
++/* a5xx: linearize the UBWC images that fd_set_shader_images() could not
++ * linearize yet, see there.
++ */
++void
++fd_image_linearize_retry(struct fd_context *ctx) assert_dt
++{
++   uint8_t pending = 0;
++
++   /* at most once per batch */
++   unsigned seqno = ctx->batch ? ctx->batch->seqno : 0;
++   if (ctx->batch && seqno == ctx->image_linearize_retry_seqno)
++      return;
++   ctx->image_linearize_retry_seqno = seqno;
++
++   ctx->image_linearize_pending = 0;
++
++   for (unsigned s = 0; s < MESA_SHADER_STAGES; s++) {
++      struct fd_shaderimg_stateobj *so = &ctx->shaderimg[s];
++
++      u_foreach_bit (i, so->enabled_mask) {
++         struct pipe_image_view *img = &so->si[i];
++         struct fd_resource *rsc = fd_resource(img->resource);
++
++         if (!rsc || rsc->b.is_shared || !rsc->layout.ubwc)
++            continue;
++
++         if (fd_resource_linearize(ctx, rsc))
++            fd_dirty_shader_resource(ctx, img->resource, (mesa_shader_stage)s,
++                                     FD_DIRTY_SHADER_IMAGE,
++                                     img->access & PIPE_IMAGE_ACCESS_WRITE);
++         else
++            pending |= BIT(s);
++      }
++   }
++
++   ctx->image_linearize_pending = pending;
++}
++
+ void
+ fd_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
+                      unsigned start, unsigned count,
+@@ -228,24 +266,20 @@ fd_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
+             bool write = buf->access & PIPE_IMAGE_ACCESS_WRITE;
+             struct fd_resource *img_rsc = fd_resource(buf->resource);
+ 
+-            /* v4: a5xx images have no UBWC: an internal A506 UBWC render
+-             * target that is bound as an image after creation goes linear
+-             * here.  If the linear transition fails, keep the slot enabled
+-             * with a NULL resource instead of clearing enabled_mask: the
+-             * gen-specific emit (e.g. fd5_emit_images -> translate_image)
+-             * turns a NULL resource into a zeroed GPU descriptor, so no
+-             * draw goes out with a stale UBWC descriptor left in this slot
+-             * from an earlier draw.  (A release build would not be stopped
+-             * by the assert that used to be inside uncompress.)
++            /* a5xx images have no UBWC: an internal A506 UBWC render target
++             * that is bound as an image after creation goes linear here;
++             * other contexts may use it meanwhile, see
++             * fd_resource_linearize().  If that is not possible yet (another
++             * context renders to it, it was written meanwhile, or an
++             * allocation failed), the slot keeps the resource and
++             * fd_context_check_storage() tries again before the next draw or
++             * dispatch, which is skipped while the image still waits (a5xx
++             * has no image for a UBWC resource; fd5_emit_images() emits none).
+              */
+             if (ctx->screen->gen == 5 && img_rsc->layout.ubwc &&
+                 !img_rsc->b.is_shared &&
+-                !fd_resource_uncompress(ctx, img_rsc, true)) {
+-               perf_debug_ctx(ctx, "a5xx: linearize of UBWC image failed, binding null image\n");
+-               pipe_resource_reference(&buf->resource, NULL);
+-               buf->resource = NULL;
+-               so->enabled_mask |= BIT(n);
+-               continue;
++                !fd_resource_linearize(ctx, img_rsc)) {
++               perf_debug_ctx(ctx, "a5xx: UBWC image not linearized yet\n");
+             }
+ 
+             fd_resource_set_usage(buf->resource, FD_DIRTY_IMAGE);
+@@ -282,6 +316,27 @@ fd_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
+    so->enabled_mask &=
+       ~(BITFIELD_MASK(unbind_num_trailing_slots) << (start + count));
+ 
++   /* a5xx: this stage waits for a linearization only while one of its bound
++    * images is still UBWC; whatever changed, the next draw or dispatch may
++    * try again
++    */
++   if (ctx->screen->gen == 5) {
++      bool pending = false;
++
++      u_foreach_bit (i, so->enabled_mask) {
++         struct fd_resource *rsc = fd_resource(so->si[i].resource);
++
++         if (rsc && !rsc->b.is_shared && rsc->layout.ubwc)
++            pending = true;
++      }
++
++      if (pending)
++         ctx->image_linearize_pending |= BIT(shader);
++      else
++         ctx->image_linearize_pending &= ~BIT(shader);
++      ctx->image_linearize_retry_seqno = UINT_MAX;
++   }
++
+    fd_context_dirty_shader(ctx, shader, FD_DIRTY_SHADER_IMAGE);
+ }
+ 
+-- 
+2.43.0
+

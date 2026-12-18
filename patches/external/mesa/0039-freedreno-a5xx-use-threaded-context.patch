@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:00:00 +0100
+Subject: [PATCH] freedreno/a5xx: use threaded context
+
+Wrap a5xx contexts in u_threaded_context, as a6xx does, so command
+stream encoding runs on a per-context driver thread instead of the
+application's GL thread. GALLIUM_THREAD=0 (debug.mesa.gallium.thread=0
+on Android) turns the threading off; the constbuf0 cap below stays.
+
+u_threaded_context requires the prefer_real_buffer_in_constbuf0 screen
+cap, so set it for a5xx as well.
+
+Depends on "freedreno: drop the batch reference of a replaced batch
+fence": a TC async flush replaces the batch's pre-created fence, and
+without that fix every such flush leaks a batch until the batch cache
+spins.
+
+Adreno 506 (ThinkSmart View, Android 17), the image with this series
+against the same image running the previous driver, 4 ABBA rounds:
+a WebView Home Assistant dashboard whose RenderThread is CPU-bound
+gains 35 % app fps (12.6 -> 17.1) and WebGL 19 % (41.8 -> 49.6); the
+web, list, animation, canvas, layer and WebGL-heavy scenes stay within
+2 %, cold app starts within the run-to-run spread. With BO heaps on the
+dashboard gain is 17 %. A threaded SurfaceFlinger context changes the
+dashboard by -1.2 % (within noise) and costs about 3.5 MiB PSS.
+
+Assisted-by: LLM
+
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_context.c b/src/gallium/drivers/freedreno/a5xx/fd5_context.c
+index 3fda7cb5320..d1f3e5126ac 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_context.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_context.c
+@@ -96,5 +96,5 @@ fd5_context_create(struct pipe_screen *pscreen, void *priv,
+    fd5_ctx->border_color_uploader =
+       u_upload_create(pctx, 4096, 0, PIPE_USAGE_STREAM, 0);
+ 
+-   return pctx;
++   return fd_context_init_tc(pctx, flags);
+ }
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+index ff34e38c67b..2a2465c472e 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -386,7 +386,7 @@ fd_init_screen_caps(struct fd_screen *screen)
+    /* this is probably not totally correct.. but it's a start: */
+ 
+    /* Supported features (boolean caps). */
+-   if (is_a6xx(screen)) {
++   if (is_a6xx(screen) || is_a5xx(screen)) {
+       /* Direct upload is slightly faster without TC, and indirect causes
+        * regression on at least a3xx.
+        */
+-- 
+2.43.0
+
