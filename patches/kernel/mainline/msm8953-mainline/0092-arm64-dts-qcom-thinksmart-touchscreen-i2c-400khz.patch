@@ -1,0 +1,28 @@
+From: ThinkSmart LineageOS 24 project (tsv-dev)
+Subject: [PATCH] arm64: dts: qcom: thinksmart: run the touchscreen I2C bus at 400 kHz
+
+&i2c_3 has no clock-frequency, so i2c-qup falls back to 100 kHz. The
+vendor (3.18) kernel of this device runs the same QUP at 400 kHz with
+both touch controllers on it, the HX83100A at 0x48 and the FT8201 at
+0x38, with the same pin configuration; nothing else is on this bus.
+
+For the HX83100A the driver needs five transfers per report. With a
+finger drag (60 Hz reports, locked to vsync) its threaded handler takes
+8.0 ms from wake-up to completion per report at 100 kHz and 2.3 ms at
+400 kHz, so each report reaches evdev about 5.7 ms sooner, with a
+timestamp closer to the scan. Report rate and phase are unchanged and
+there were no read or checksum errors. The FT8201 variant was not
+tested at 400 kHz on mainline.
+
+Assisted-by: LLM
+
+--- a/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts
++++ b/arch/arm64/boot/dts/qcom/apq8053-lenovo-cd-18781y.dts
+@@ -380,6 +380,7 @@
+ };
+ 
+ &i2c_3 {
++	clock-frequency = <400000>;
+ 	status = "okay";
+ 
+ 	ft8201_ts: touchscreen@38 {
