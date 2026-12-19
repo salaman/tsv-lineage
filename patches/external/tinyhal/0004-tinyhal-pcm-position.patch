@@ -1,0 +1,20 @@
+Subject: [PATCH] tinyhal: Keep the PCM output frame count in 64 bits
+
+The presentation API reports uint64_t, but the accumulator wraps after
+24 h 51 min at 48 kHz. FastMixer then reports an additional 89478485.33 ms
+of latency per wrap. Both PCM and Fluence VoIP use the same accumulator.
+
+Source: ThinkSmart View long-running playback investigation.
+Base-commit: e2e5a2ecdeb20b99d5f5ad4a3472c96c45faeaa5
+---
+diff --git a/audio/audio_hw.c b/audio/audio_hw.c
+index 24c7d0d..e28e06f 100644
+--- a/audio/audio_hw.c
++++ b/audio/audio_hw.c
+@@ -171,5 +171,5 @@ struct stream_out_pcm {
+     uint32_t hw_sample_rate;    /* Actual sample rate of hardware */
+     int hw_channel_count;       /* Actual number of output channels */
+-    unsigned int frames_written;
++    uint64_t frames_written;
+     struct timespec timestamp;
+ };
