@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: shady <106117+shady@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:45:00 +0100
+Subject: [PATCH] freedreno/drm: release rejected BOs when a cache retry succeeds
+
+Consider two idle buffer objects A and B in the same bucket with matching
+allocation flags. find_in_bucket() removes A. If madvise(A, WILLNEED)
+reports its backing pages were purged, fd_bo_cache_alloc() queues A on
+a stack-local deletion list and retries. If B is retained, the function
+returns B immediately. The miss path drains the list, but this hit skips
+it. A is no longer in the bucket, so later cache expiry cannot reclaim it.
+
+Drain the list outside the cache lock before returning B. The helper is
+a no-op on an empty list. This also covers multiple rejected candidates
+before a hit. It releases BO metadata, GEM handles and associated
+references; purged bytes do not represent resident memory.
+
+Fixes: 5136f25667a ("freedreno/drm: Rework batch BO delete")
+Generated-by: LLM
+
+diff --git a/src/freedreno/drm/freedreno_bo_cache.c b/src/freedreno/drm/freedreno_bo_cache.c
+--- a/src/freedreno/drm/freedreno_bo_cache.c
++++ b/src/freedreno/drm/freedreno_bo_cache.c
+@@ -261,6 +261,7 @@ fd_bo_cache_alloc(struct fd_bo_cache *cache, uint32_t *size, uint32_t flags)
+          bo->reloc_flags = FD_RELOC_FLAGS_INIT;
+          BO_CACHE_INC(bucket, hits);
+          fd_alloc_log(bo, FD_ALLOC_CACHE, FD_ALLOC_ACTIVE);
++         fd_bo_del_list_nocache(&freelist);
+          return bo;
+       }
+       BO_CACHE_INC(bucket, misses);
