@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Emma Anholt <anholt@igalia.com>
+Date: Sat, 21 Nov 2026 06:21:36 +0000
+Subject: [PATCH] freedreno/a5xx: late depth test for alpha-to-coverage
+
+With alpha-to-coverage the colour output decides which samples are
+covered, but the driver keeps the early depth test, so samples without
+coverage still write depth. What is drawn behind them later is missing.
+
+Treat alpha-to-coverage as a discard-like operation and test depth after
+the shader. This state depends on the blend state now, so emit it again
+when the blend state changes.
+
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46890>
+[backport, message rewritten: only the alpha-to-coverage part. Without the LRZ hunks and the
+state for the binning pass: LRZ is off by default on a5xx, and without it
+that pass tests no depth. Without writes_smask: this version never writes a
+sample mask from the shader on a5xx.]
+(cherry picked from commit 4e200f116009188833987c539bb945bff6f9da85)
+Generated-by: LLM
+Assisted-by: LLM
+
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
+index 73b4cbf..d911566 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
+@@ -563,10 +563,13 @@ fd5_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+                         A5XX_RB_STENCILREFMASK_BF_STENCILREF(sr->ref_value[1]));
+    }
+ 
+-   if (dirty & (FD_DIRTY_ZSA | FD_DIRTY_RASTERIZER | FD_DIRTY_PROG)) {
++   if (dirty & (FD_DIRTY_ZSA | FD_DIRTY_RASTERIZER | FD_DIRTY_PROG |
++                FD_DIRTY_BLEND)) {
+       struct fd5_zsa_stateobj *zsa = fd5_zsa_stateobj(ctx->zsa);
+       bool fragz = fp->no_earlyz || fp->has_kill || zsa->base.alpha_enabled ||
+-                   fp->writes_pos;
++                   fp->writes_pos ||
++                   (ctx->blend->alpha_to_coverage &&
++                    !fp->fs.early_fragment_tests);
+ 
+       OUT_PKT4(ring, REG_A5XX_RB_DEPTH_CNTL, 1);
+       OUT_RING(ring, zsa->rb_depth_cntl);
+-- 
+2.56.1
+
