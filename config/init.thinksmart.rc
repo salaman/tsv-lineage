@@ -34,6 +34,11 @@ on property:persist.sys.zram_enabled=1
     swapon_all /vendor/etc/fstab.thinksmart
 
 on fs
+    # Bound the eMMC runtime suspend delay: the stock 50 ms makes the first read
+    # after a short pause wait about 15 ms for the wake and blocks CPU frequency
+    # changes while it switches clocks. Runtime PM stays on; the host still
+    # suspends when the device is really idle.
+    write /sys/devices/platform/soc@0/7824900.mmc/power/autosuspend_delay_ms 1000
     mount_all /vendor/etc/fstab.thinksmart --early
 
 on late-fs
