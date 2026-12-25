@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:00:18 +0100
+Subject: [PATCH] clk: qcom: apcs-msm8953: always select the source of the
+ current parent
+
+When the stock boot loader starts the recovery directly, the mux of CPUs
+4 to 7 is still on source 0 (XO), which is not in the parent map. The
+clock core takes the APCS PLL for the current parent, so it never calls
+set_parent, and mux_div_set_rate() writes the old source again at every
+rate change. clk_summary shows 1804.8 MHz while the mux register still
+says source 0. The sha256 of 16 MiB takes about 5 s on CPUs 4 and 7,
+against 80 ms with this patch.
+
+lk2nd selects GPLL0 for this cluster before it starts the kernel, so only
+a direct start shows this.
+
+Write the source of the parent the clock core works with at every rate
+change. The PLL is enabled by then, because the clocks are critical.
+
+Assisted-by: LLM
+---
+ drivers/clk/qcom/apcs-msm8953.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/drivers/clk/qcom/apcs-msm8953.c b/drivers/clk/qcom/apcs-msm8953.c
+index 46b3e0874654..9f296ad9fcde 100644
+--- a/drivers/clk/qcom/apcs-msm8953.c
++++ b/drivers/clk/qcom/apcs-msm8953.c
+@@ -191,6 +191,18 @@ static int apcs_msm8953_determine_rate(struct clk_hw *hw,
+ 	return 0;
+ }
+ 
++/*
++ * The boot loader can leave a mux on a source that is not in the parent map,
++ * such as XO. The clock core then takes the first parent for the current one and
++ * never switches. So always write the source of the parent the core works with.
++ */
++static int apcs_msm8953_set_rate(struct clk_hw *hw, unsigned long rate,
++				 unsigned long prate)
++{
++	return clk_regmap_mux_div_ops.set_rate_and_parent(hw, rate, prate,
++						clk_hw_get_parent_index(hw));
++}
++
+ static int apcs_pll_notifier(struct notifier_block *nb, unsigned long action,
+ 			     void *data)
+ {
+@@ -408,6 +420,7 @@ static int apcs_msm8953_probe(struct platform_device *pdev)
+ 
+ 	apcs_md_ops = clk_regmap_mux_div_ops;
+ 	apcs_md_ops.determine_rate = apcs_msm8953_determine_rate;
++	apcs_md_ops.set_rate = apcs_msm8953_set_rate;
+ 
+ 	data = devm_kzalloc(dev, struct_size(data, hws, APCS_NUM_CLOCKS),
+ 		       GFP_KERNEL);
+-- 
+2.56.1
+
