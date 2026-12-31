@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 13:00:00 +0100
+Subject: [PATCH] SystemUI: message for the microphone and camera switches
+
+The microphone button and the camera slider switch the sensor off in
+hardware. Android follows their state as hardware sensor privacy, but
+shows nothing when it changes.
+
+Show a short message on a change, with the texts SystemUI already has in
+every language. Toasts wait for each other, so quick changes would be
+shown too late. The message therefore has its own window: above the lock
+screen, without focus or touch, gone after 2.5 s or the longer time set
+under accessibility. A new change replaces the message that is still
+there. Screen readers get the event a toast sends.
+
+Assisted-by: LLM
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/packages/SystemUI/src/com/android/systemui/toast/SensorSwitchToast.java b/packages/SystemUI/src/com/android/systemui/toast/SensorSwitchToast.java
+new file mode 100644
+index 000000000000..876cd24902b0
+--- /dev/null
++++ b/packages/SystemUI/src/com/android/systemui/toast/SensorSwitchToast.java
+@@ -0,0 +1,130 @@
++/*
++ * SPDX-FileCopyrightText: The LineageOS Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++package com.android.systemui.toast;
++
++import static android.hardware.SensorPrivacyManager.Sensors.CAMERA;
++import static android.hardware.SensorPrivacyManager.Sensors.MICROPHONE;
++
++import android.animation.Animator;
++import android.content.Context;
++import android.graphics.PixelFormat;
++import android.os.Handler;
++import android.util.SparseBooleanArray;
++import android.view.View;
++import android.view.WindowManager;
++import android.view.accessibility.AccessibilityEvent;
++import android.view.accessibility.AccessibilityManager;
++import android.widget.Toast;
++
++import androidx.annotation.Nullable;
++
++import com.android.systemui.CoreStartable;
++import com.android.systemui.dagger.SysUISingleton;
++import com.android.systemui.dagger.qualifiers.Main;
++import com.android.systemui.res.R;
++import com.android.systemui.statusbar.policy.IndividualSensorPrivacyController;
++
++import javax.inject.Inject;
++
++/**
++ * Says on the screen that the microphone or the camera was turned on or off with its switch on the
++ * device. Looks like a toast, but is a window of its own: toasts wait for each other, so quick
++ * changes would be shown long after they happened.
++ */
++@SysUISingleton
++public class SensorSwitchToast implements CoreStartable, IndividualSensorPrivacyController.Callback {
++    private static final int[] SENSORS = {MICROPHONE, CAMERA};
++    private static final int SHOW_MS = 2500;
++
++    private final Context mContext;
++    private final Handler mHandler;
++    private final WindowManager mWindowManager;
++    private final ToastFactory mToastFactory;
++    private final IndividualSensorPrivacyController mPrivacyController;
++    private final SparseBooleanArray mBlocked = new SparseBooleanArray();
++    private final Runnable mHide = this::hide;
++    @Nullable private View mView;
++
++    @Inject
++    public SensorSwitchToast(Context context, @Main Handler handler, WindowManager windowManager,
++            ToastFactory toastFactory, IndividualSensorPrivacyController privacyController) {
++        mContext = context;
++        mHandler = handler;
++        mWindowManager = windowManager;
++        mToastFactory = toastFactory;
++        mPrivacyController = privacyController;
++    }
++
++    @Override
++    public void start() {
++        for (int sensor : SENSORS) {
++            mBlocked.put(sensor, mPrivacyController.isSensorBlockedByHardwareToggle(sensor));
++        }
++        mPrivacyController.addCallback(this);
++    }
++
++    @Override
++    public void onSensorBlockedChanged(int sensor, boolean unused) {
++        final boolean blocked = mPrivacyController.isSensorBlockedByHardwareToggle(sensor);
++        if (mBlocked.get(sensor) == blocked) return;
++        mBlocked.put(sensor, blocked);
++        if (sensor == MICROPHONE) {
++            show(blocked ? R.string.sensor_privacy_mic_turned_off_dialog_title
++                    : R.string.sensor_privacy_mic_turned_on_dialog_title);
++        } else if (sensor == CAMERA) {
++            show(blocked ? R.string.sensor_privacy_camera_turned_off_dialog_title
++                    : R.string.sensor_privacy_camera_turned_on_dialog_title);
++        }
++    }
++
++    private void show(int textId) {
++        hide();
++        final CharSequence text = mContext.getText(textId);
++        final SystemUIToast toast = mToastFactory.createToast(mContext, mContext, text,
++                mContext.getPackageName(), mContext.getUserId(),
++                mContext.getResources().getConfiguration().orientation);
++
++        final WindowManager.LayoutParams params = new WindowManager.LayoutParams(
++                WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
++                WindowManager.LayoutParams.TYPE_KEYGUARD_DIALOG,
++                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
++                        | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
++                PixelFormat.TRANSLUCENT);
++        params.gravity = toast.getGravity();
++        params.x = toast.getXOffset();
++        params.y = toast.getYOffset();
++        params.setTitle("SensorSwitchToast");
++        params.accessibilityTitle = text;
++        params.setTrustedOverlay();
++        params.setFitInsetsIgnoringVisibility(true);
++
++        mView = toast.getView();
++        mWindowManager.addView(mView, params);
++        final Animator in = toast.getInAnimation();
++        if (in != null) in.start();
++        final AccessibilityManager manager = mContext.getSystemService(AccessibilityManager.class);
++        mHandler.postDelayed(mHide, manager.getRecommendedTimeoutMillis(SHOW_MS,
++                AccessibilityManager.FLAG_CONTENT_TEXT));
++        announce(manager, text);
++    }
++
++    /** What a toast sends, so that a screen reader says it. */
++    private void announce(AccessibilityManager manager, CharSequence text) {
++        if (!manager.isEnabled()) return;
++        final AccessibilityEvent event = new AccessibilityEvent(
++                AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED);
++        event.setClassName(Toast.class.getName());
++        event.setPackageName(mContext.getPackageName());
++        event.getText().add(text);
++        manager.sendAccessibilityEvent(event);
++    }
++
++    private void hide() {
++        mHandler.removeCallbacks(mHide);
++        if (mView == null) return;
++        mWindowManager.removeViewImmediate(mView);
++        mView = null;
++    }
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/toast/ToastModule.kt b/packages/SystemUI/src/com/android/systemui/toast/ToastModule.kt
+index 6cd999320236..e6b3083c3e44 100644
+--- a/packages/SystemUI/src/com/android/systemui/toast/ToastModule.kt
++++ b/packages/SystemUI/src/com/android/systemui/toast/ToastModule.kt
+@@ -32,6 +32,12 @@ interface ToastModule {
+     @ClassKey(ToastUI::class)
+     fun bindToastUIStartable(service: ToastUI): CoreStartable
+ 
++    /** Shows that the microphone or the camera was switched on or off on the device. */
++    @Binds
++    @IntoMap
++    @ClassKey(SensorSwitchToast::class)
++    fun bindSensorSwitchToastStartable(service: SensorSwitchToast): CoreStartable
++
+     /** Listen to config changes for ToastUI. */
+     @Binds @IntoSet fun bindToastUIConfigChanges(service: ToastUI): ConfigurationListener
+ }
