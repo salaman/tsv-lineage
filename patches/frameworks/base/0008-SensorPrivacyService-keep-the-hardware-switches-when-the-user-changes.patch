@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 13:00:00 +0100
+Subject: [PATCH] SensorPrivacyService: keep the hardware switches when the user
+ changes
+
+The state of the hardware switches is kept per user and set only for the
+user that is active. After a change of user Android therefore takes a
+microphone or camera that is switched off for switched on, and tells the
+listeners so.
+
+The switches belong to the device: give the new user the state of the
+previous one.
+
+Assisted-by: LLM
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/services/core/java/com/android/server/sensorprivacy/SensorPrivacyService.java b/services/core/java/com/android/server/sensorprivacy/SensorPrivacyService.java
+index 792d8fff62b1..1df3866a3d83 100644
+--- a/services/core/java/com/android/server/sensorprivacy/SensorPrivacyService.java
++++ b/services/core/java/com/android/server/sensorprivacy/SensorPrivacyService.java
+@@ -1439,6 +1439,14 @@ public final class SensorPrivacyService extends SystemService {
+                 camState[swToggleIdx] = isToggleSensorPrivacyEnabledInternal(to,
+                         TOGGLE_TYPE_SOFTWARE, CAMERA);
+             });
++            // The HW toggles belong to the device: the new user gets the state they have now
++            if (from != USER_NULL) {
++                for (int sensor : new int[] {MICROPHONE, CAMERA}) {
++                    setToggleSensorPrivacyUnchecked(TOGGLE_TYPE_HARDWARE, to, OTHER, sensor,
++                            isToggleSensorPrivacyEnabledInternal(from, TOGGLE_TYPE_HARDWARE,
++                                    sensor));
++                }
++            }
+             // Get HW toggles state
+             mSensorPrivacyStateController.atomic(() -> {
+                 prevMicState[hwToggleIdx] = isToggleSensorPrivacyEnabledInternal(from,
