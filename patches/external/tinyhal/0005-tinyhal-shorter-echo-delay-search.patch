@@ -1,0 +1,104 @@
+Subject: [PATCH] tinyhal: Search a shorter delay in the voice echo canceller
+
+AEC3 searches 512 ms for the delay between the speaker reference and the
+echo. Here the time stamps of the PCM devices already align the reference.
+The speaker buffer is 40 ms and the reference history adds 60 ms of silence,
+so time stamps that are off by more than about 100 ms find no reference at
+all. Two delay filters, 224 ms, cover everything that can still be found.
+
+On the ThinkSmart View the audio HAL goes from 182-195 to 154-169 million
+CPU cycles per second in a call. Three recordings from the device, replayed
+with two and with five filters and the reference 10 ms ahead of the echo,
+give the same echo reduction (35 dB after 4 s) and the same near voice. With
+the reference only 3 ms ahead both are poor (6 to 17 dB). Three of three live
+recordings with two filters reached 35 dB.
+
+Source: ThinkSmart View call measurements.
+Assisted-by: LLM
+Base-commit: e2e5a2ecdeb20b99d5f5ad4a3472c96c45faeaa5
+---
+diff --git a/audio/Android.bp b/audio/Android.bp
+index 2d18f27..e42ac40 100644
+--- a/audio/Android.bp
++++ b/audio/Android.bp
+@@ -23,6 +23,12 @@ tinyhal_voice_aec_libs = [
+     "webrtc_audio_processing",
+ ]
+ 
++// As in webrtc_defaults, for its AEC3 header.
++tinyhal_voice_aec_cflags = [
++    "-DWEBRTC_APM_DEBUG_DUMP=0",
++    "-DWEBRTC_POSIX",
++]
++
+ cc_library_shared {
+     name: "audio.primary.tinyhal",
+     relative_install_path: "hw",
+@@ -76,7 +82,7 @@ cc_library_shared {
+         any @ flag_val: ["-DIN_RATE_DEFAULT=" + flag_val],
+         default: ["-DIN_RATE_DEFAULT=44100"],
+     }) + select(soong_config_variable("tinyhal", "voice_aec"), {
+-        true: ["-DTINYHAL_VOICE_AEC"],
++        true: ["-DTINYHAL_VOICE_AEC"] + tinyhal_voice_aec_cflags,
+         default: [],
+     }),
+     shared_libs: [
+@@ -117,6 +123,7 @@ cc_test_host {
+         "tests/voice_aec_test.cpp",
+         "voice_aec.cpp",
+     ],
++    cflags: tinyhal_voice_aec_cflags,
+     local_include_dirs: ["."],
+     shared_libs: ["liblog"],
+     static_libs: tinyhal_voice_aec_libs,
+diff --git a/audio/voice_aec.cpp b/audio/voice_aec.cpp
+index dad8c86..f1fb2b4 100644
+--- a/audio/voice_aec.cpp
++++ b/audio/voice_aec.cpp
+@@ -5,14 +5,35 @@
+ 
+ #include <audio_processing.h>
+ #include <log/log.h>
++#include <modules/audio_processing/aec3/echo_canceller3.h>
+ 
+ #include <cstring>
++#include <memory>
+ #include <mutex>
+ #include <new>
+ 
+ using voice_aec_detail::frame_time;
+ using voice_aec_detail::kDiscontinuityNs;
+ 
++namespace {
++
++// The time stamps already align the speaker reference, so the canceller only has to search 224 ms
++// for the remaining delay instead of the default 512 ms. That search is its largest CPU cost.
++constexpr size_t kDelayFilters = 2;
++
++class EchoCancellerFactory : public webrtc::EchoControlFactory {
++  public:
++    std::unique_ptr<webrtc::EchoControl> Create(int rate, int render_channels,
++                                                int capture_channels) override {
++        webrtc::EchoCanceller3Config config;
++        config.delay.num_filters = kDelayFilters;
++        return std::make_unique<webrtc::EchoCanceller3>(config, absl::nullopt, rate,
++                                                        render_channels, capture_channels);
++    }
++};
++
++}  // namespace
++
+ struct voice_aec_reference {
+     std::mutex lock;
+     voice_aec_detail::PlaybackHistory history;
+@@ -91,7 +112,9 @@ void voice_aec_process(voice_aec_reference* reference, voice_aec** state, int16_
+             current.apm = nullptr;
+         }
+         if (!current.apm) {
+-            current.apm = webrtc::AudioProcessingBuilder().Create();
++            current.apm = webrtc::AudioProcessingBuilder()
++                                  .SetEchoControlFactory(std::make_unique<EchoCancellerFactory>())
++                                  .Create();
+             if (!current.apm) {
+                 ALOGE("Cannot initialize WebRTC echo cancellation");
+                 current.failed = true;
